@@ -34,11 +34,11 @@ static constexpr const char *TYPED_DIVISION_FUNCTION = "polyglot_typed_division"
 // Rust core
 //===--------------------------------------------------------------------===//
 static polyglot_str Ref(const string &value) {
-	return {const_data_ptr_cast(value.data()), value.size()};
+	return {const_data_ptr_cast(value.data()), static_cast<size_t>(value.size())};
 }
 
 static polyglot_str Ref(const string_t &value) {
-	return {const_data_ptr_cast(value.GetData()), value.GetSize()};
+	return {const_data_ptr_cast(value.GetData()), static_cast<size_t>(value.GetSize())};
 }
 
 static void CollectString(void *context, const uint8_t *data, size_t len) {
