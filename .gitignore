@@ -1,9 +1,10 @@
-/target
 build
-configure
+target
 .idea
 duckdb_unittest_tempdir
 /test/bin
 venv
+__pycache__
 
 external-projects/
+.cache

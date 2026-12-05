@@ -4,6 +4,8 @@
 
 require polyglot
 
+require json
+
 # ============== polyglot_transpile: basic ==============
 
 # Identity transpile
@@ -180,7 +182,7 @@ SELECT CAST(x AS DOUBLE PRECISION)
 query I
 SELECT polyglot_transpile('SELECT DATEDIFF(''day'', ''2020-01-01'', ''2025-10-12'')', 'snowflake', 'postgresql');
 ----
-SELECT CAST(EXTRACT(epoch FROM CAST('2025-10-12' AS TIMESTAMP) - CAST('2020-01-01' AS TIMESTAMP)) / 86400 AS BIGINT)
+SELECT CAST(EXTRACT(epoch FROM DATE_TRUNC('DAY', CAST('2025-10-12' AS TIMESTAMP)) - DATE_TRUNC('DAY', CAST('2020-01-01' AS TIMESTAMP))) / 86400 AS BIGINT)
 
 # Invalid to_dialect returns error
 statement error

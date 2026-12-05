@@ -1,27 +1,21 @@
 [package]
-name = "polyglot"
-version = "0.5.0"
+name = "polyglot_core"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.96"
+publish = false
 
+# The DuckDB extension itself is the C++ entry point in src/polyglot_extension.cpp.
+# This crate is the translation engine it links statically, exposed through the
+# C ABI declared in src/include/polyglot_core.h.
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["staticlib", "rlib"]
 
 [profile.release]
 lto = true
 strip = true
-
-[[example]]
-# crate-type can't be (at the moment) be overriden for specific targets
-# src/wasm_lib.rs forwards to src/lib.rs so that we can change from cdylib
-# (that is needed while compiling natively) to staticlib (needed since the
-# actual linking will be done via emcc
-name = "polyglot"
-path = "src/wasm_lib.rs"
-crate-type = ["staticlib"]
+panic = "unwind"
 
 [dependencies]
-duckdb-neo = { version = "=0.20000.1", default-features = false, features = ["build-extension"] }
-duckdb-loadable-macros = { version = "1.20000.1", features = ["neo"] }
-polyglot-sql = "0.13.5"
+polyglot-sql = "=0.14.4"
 serde_json = "1"
