@@ -18,11 +18,38 @@ jobs:
     name: Build extension binaries
     uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@v2.0-cyanoptera
     with:
-      duckdb_version: v2.0.0
+      duckdb_version: v2.0.1
       ci_tools_version: v2.0-cyanoptera
       extension_name: polyglot
-      extra_toolchains: rust;python3
+      extra_toolchains: rust
       exclude_archs: 'wasm_threads;linux_amd64_musl;windows_arm64;windows_amd64_mingw;osx_amd64'
+
+  # Prepared statements and a Quack loopback server, run with the released
+  # DuckDB Python client against the extension binary built above.
+  client-tests:
+    name: Client tests (prepared statements, Quack)
+    needs: duckdb-stable-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: polyglot-v2.0.1-extension-linux_amd64
+          path: artifact
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install duckdb==2.0.1
+      - name: Run client tests
+        working-directory: test/python
+        env:
+          POLYGLOT_DUCKDB_VERSION: 2.0.1
+        run: |
+          export POLYGLOT_EXTENSION="$(find "$GITHUB_WORKSPACE/artifact" -name 'polyglot.duckdb_extension' | head -n 1)"
+          python -m unittest -v test_prepared test_quack
 
   sign:
     if: github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main')

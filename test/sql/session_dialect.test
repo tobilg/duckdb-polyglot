@@ -1,0 +1,318 @@
+# name: test/sql/session_dialect.test
+# description: Transparent translation of a connection's SQL through polyglot_input_dialect
+# group: [polyglot]
+
+require polyglot
+
+# ============== Loading the extension changes nothing ==============
+
+query T
+SELECT TRUE || FALSE;
+----
+truefalse
+
+query T
+SELECT current_setting('polyglot_input_dialect');
+----
+(empty)
+
+statement error
+SELECT TOP 2 n FROM (VALUES (3), (1), (2)) AS t(n) ORDER BY n;
+----
+Parser Error
+
+# ============== Activation needs the parser override ==============
+
+# Without it the setting could not take effect, so selecting a dialect is refused.
+statement error
+SET SESSION polyglot_input_dialect = 'tsql';
+----
+SET SESSION allow_parser_override_extension = 'strict'
+
+statement ok
+SET SESSION allow_parser_override_extension = 'fallback';
+
+# 'fallback' would run statements polyglot rejects as DuckDB SQL.
+statement error
+SET SESSION polyglot_input_dialect = 'tsql';
+----
+SET SESSION allow_parser_override_extension = 'strict'
+
+query T
+SELECT current_setting('polyglot_input_dialect');
+----
+(empty)
+
+statement ok
+SET SESSION allow_parser_override_extension = 'strict';
+
+# The override alone keeps DuckDB semantics.
+query T
+SELECT TRUE || FALSE;
+----
+truefalse
+
+# ============== Invalid selections ==============
+
+statement error
+SET SESSION polyglot_input_dialect = 'not_a_dialect';
+----
+Unknown SQL dialect 'not_a_dialect'
+
+statement error
+SET GLOBAL polyglot_input_dialect = 'tsql';
+----
+cannot be set globally
+
+# A failed selection leaves the connection on DuckDB SQL.
+query TT
+SELECT current_setting('polyglot_input_dialect'), TRUE || FALSE;
+----
+(empty)	truefalse
+
+# ============== T-SQL ==============
+
+statement ok
+SET SESSION polyglot_input_dialect = 'tsql';
+
+query I
+SELECT TOP 2 n FROM (VALUES (3), (1), (2)) AS t(n) ORDER BY n;
+----
+1
+2
+
+query T
+SELECT current_setting('polyglot_input_dialect');
+----
+tsql
+
+# Aliases are validated and normalized by the Rust core.
+statement ok
+SET polyglot_input_dialect = 'MSSQL';
+
+query T
+SELECT current_setting('polyglot_input_dialect');
+----
+tsql
+
+# T-SQL divides integers as integers.
+query IT
+SELECT 7 / 2, typeof(7 / 2);
+----
+3	INTEGER
+
+# ============== Errors surface, nothing falls back to DuckDB SQL ==============
+
+statement error
+SELECT FROM WHERE;
+----
+polyglot could not translate this tsql statement
+
+# DuckDB syntax is read as T-SQL, never executed natively: brackets quote identifiers in T-SQL.
+statement error
+SELECT [1, 2, 3][1];
+----
+Referenced column "1, 2, 3" was not found
+
+statement error
+SELECT @x + 1;
+----
+Unsupported: tsql variable @x
+
+# An invalid switch keeps the current dialect.
+statement error
+SET polyglot_input_dialect = 'klingon';
+----
+Unknown SQL dialect 'klingon'
+
+query I
+SELECT TOP 1 42;
+----
+42
+
+# The override cannot be relaxed while a dialect is selected.
+statement error
+SET SESSION allow_parser_override_extension = 'default';
+----
+must stay 'strict'
+
+statement error
+RESET allow_parser_override_extension;
+----
+must stay 'strict'
+
+statement ok
+SET SESSION allow_parser_override_extension = 'strict';
+
+# ============== Switching: MySQL ==============
+
+statement ok
+SET SESSION polyglot_input_dialect = 'mysql';
+
+# DuckDB accepts this text as well, as string concatenation: the hook runs for every statement.
+query TT
+SELECT TRUE || FALSE, typeof(TRUE || FALSE);
+----
+true	BOOLEAN
+
+query I
+SELECT n FROM (VALUES (10), (20), (30), (40)) AS t(n) ORDER BY n LIMIT 1, 2;
+----
+20
+30
+
+# MySQL divides fractionally where T-SQL divided integers.
+query R
+SELECT 7 / 2;
+----
+3.5
+
+# ============== Batches ==============
+
+statement ok
+CREATE TEMPORARY TABLE batch_log (id INT, note VARCHAR);
+
+# Statement boundaries are MySQL's: semicolons in strings and comments do not split.
+statement ok
+INSERT INTO batch_log VALUES (1, 'a;b') /* not; a boundary */; INSERT INTO batch_log VALUES (2, 'it''s; fine'); -- trailing; comment
+INSERT INTO batch_log VALUES (3, TRUE || FALSE)
+
+query IT
+SELECT id, note FROM batch_log ORDER BY id;
+----
+1	a;b
+2	it's; fine
+3	true
+
+# A batch is translated as a whole with the dialect that is active when it is submitted,
+# so it cannot switch dialect midway: it is rejected before any of it runs.
+statement error
+INSERT INTO batch_log VALUES (4, 'no'); SET polyglot_input_dialect = 'tsql'; SELECT TOP 1 1;
+----
+cannot change in the middle of a batch
+
+statement error
+INSERT INTO batch_log VALUES (4, 'no'); RESET polyglot_input_dialect;
+----
+cannot change in the middle of a batch
+
+query II
+SELECT count(*), max(id) FROM batch_log;
+----
+3	3
+
+query T
+SELECT current_setting('polyglot_input_dialect');
+----
+mysql
+
+# One failing statement fails the whole batch before it starts.
+statement error
+INSERT INTO batch_log VALUES (5, 'no'); SELECT FROM WHERE;
+----
+polyglot
+
+query I
+SELECT count(*) FROM batch_log;
+----
+3
+
+# ============== polyglot_query keeps its explicit dialect ==============
+
+# The session dialect is MySQL, the helper is asked for PostgreSQL: || concatenates.
+query T
+SELECT * FROM polyglot_query('SELECT TRUE || FALSE AS v', 'postgres');
+----
+truefalse
+
+query T
+SELECT * FROM polyglot_query('SELECT TRUE || FALSE AS v', 'mysql');
+----
+true
+
+query I
+SELECT * FROM polyglot_query('SELECT TOP 2 id FROM batch_log ORDER BY id DESC', 'tsql');
+----
+3
+2
+
+# The generated DuckDB SQL is parsed natively, once: DuckDB-only syntax survives a MySQL session,
+# with temporary tables and native decimal, nested and NULL results.
+query TTTT
+SELECT typeof(amount), typeof(items), typeof(record), typeof(nothing)
+FROM polyglot_query('SELECT CAST(123456789.1234 AS DECIMAL(18,4)) AS amount, [1, NULL, 3] AS items, {''name'': ''duckdb'', ''missing'': NULL} AS record, CAST(NULL AS INTEGER) AS nothing', 'duckdb');
+----
+DECIMAL(18,4)	INTEGER[]	STRUCT("name" VARCHAR, missing "NULL")	INTEGER
+
+query TTTT
+SELECT * FROM polyglot_query('SELECT CAST(123456789.1234 AS DECIMAL(18,4)) AS amount, [1, NULL, 3] AS items, {''name'': ''duckdb'', ''missing'': NULL} AS record, CAST(NULL AS INTEGER) AS nothing', 'duckdb');
+----
+123456789.1234	[1, NULL, 3]	{'name': duckdb, 'missing': NULL}	NULL
+
+query I
+SELECT count(*) FROM polyglot_query('SELECT id FROM batch_log WHERE note LIKE ''%;%''', 'postgres');
+----
+2
+
+statement error
+SELECT * FROM polyglot_query('SELECT 1', 'not_a_dialect');
+----
+polyglot
+
+statement error
+SELECT * FROM polyglot_query('SELECT 1; SELECT 2', 'mysql');
+----
+polyglot_query expects a single SELECT statement
+
+# ============== Reset ==============
+
+statement ok
+RESET polyglot_input_dialect;
+
+query TT
+SELECT current_setting('polyglot_input_dialect'), TRUE || FALSE;
+----
+(empty)	truefalse
+
+# Selecting DuckDB itself is the same as no dialect.
+statement ok
+SET polyglot_input_dialect = 'duckdb';
+
+query T
+SELECT [1, 2, 3][1] || 'x';
+----
+1x
+
+# Reset after a failed statement in a foreign dialect.
+statement ok
+SET polyglot_input_dialect = 'postgres';
+
+statement error
+SELECT FROM WHERE;
+----
+polyglot
+
+statement ok
+RESET polyglot_input_dialect;
+
+query T
+SELECT TRUE || FALSE;
+----
+truefalse
+
+# In DuckDB mode a batch cannot select a dialect for its own remaining statements either.
+statement error
+SET polyglot_input_dialect = 'tsql'; SELECT 1;
+----
+cannot change in the middle of a batch
+
+query T
+SELECT current_setting('polyglot_input_dialect');
+----
+(empty)
+
+statement ok
+RESET allow_parser_override_extension;
+
+statement ok
+DROP TABLE batch_log;

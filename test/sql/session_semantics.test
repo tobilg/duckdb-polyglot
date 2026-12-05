@@ -1,0 +1,242 @@
+# name: test/sql/session_semantics.test
+# description: Result values and types, transactions and independent sessions under an input dialect
+# group: [polyglot]
+
+require polyglot
+
+# ============== PostgreSQL division ==============
+
+statement ok
+SET SESSION allow_parser_override_extension = 'strict';
+
+# DuckDB itself: / is always fractional.
+query RT
+SELECT 5 / 2, typeof(5 / 2);
+----
+2.5	DOUBLE
+
+statement ok
+SET SESSION polyglot_input_dialect = 'postgresql';
+
+query IT
+SELECT 5 / 2, typeof(5 / 2);
+----
+2	INTEGER
+
+# Integer division truncates toward zero and keeps the wider integer type.
+query IITT
+SELECT -5 / 2, 7 / -2, typeof(CAST(5 AS BIGINT) / 2), typeof(CAST(5 AS SMALLINT) / CAST(2 AS SMALLINT));
+----
+-2	-3	BIGINT	SMALLINT
+
+# Fractional operands divide fractionally.
+query RRRR
+SELECT 5.0 / 2, 5 / 2.0, CAST(5 AS DOUBLE PRECISION) / 2, CAST(5 AS NUMERIC(10, 2)) / 2;
+----
+2.5	2.5	2.5	2.5
+
+query I
+SELECT 100 / 7 / 2;
+----
+7
+
+statement ok
+CREATE TEMPORARY TABLE division_operands (i INTEGER, b BIGINT, d DOUBLE PRECISION, n NUMERIC(10, 2));
+
+statement ok
+INSERT INTO division_operands VALUES (7, 7, 7, 7), (NULL, 9, 9, 9);
+
+# Column types decide, row by row values do not.
+query IIRRT
+SELECT i / 2, b / 2, d / 2, n / 2, typeof(i / b) FROM division_operands ORDER BY b;
+----
+3	3	3.5	3.5	BIGINT
+NULL	4	4.5	4.5	BIGINT
+
+query I
+SELECT sum(b) / count(*) FROM division_operands;
+----
+8
+
+statement ok
+PREPARE typed_division AS SELECT $1 / $2;
+
+query I
+EXECUTE typed_division(5, 2);
+----
+2
+
+query R
+EXECUTE typed_division(5.0, 2);
+----
+2.5
+
+# polyglot_query applies the same semantics for its explicit dialect.
+query IR
+SELECT * FROM polyglot_query('SELECT 5 / 2 AS pg, 5.0 / 2 AS frac', 'postgres');
+----
+2	2.5
+
+query R
+SELECT * FROM polyglot_query('SELECT 5 / 2 AS v', 'bigquery');
+----
+2.5
+
+# polyglot_transpile stays a text translation.
+query T
+SELECT polyglot_transpile('SELECT 5 / 2', 'postgres');
+----
+SELECT 5 / 2
+
+# ============== Transactions ==============
+
+statement ok
+CREATE TEMPORARY TABLE tx_log (id INT);
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO tx_log VALUES (1), (2);
+
+query I
+SELECT count(*) FROM tx_log;
+----
+2
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM tx_log;
+----
+0
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO tx_log VALUES (3);
+
+statement ok
+COMMIT;
+
+query I
+SELECT id FROM tx_log;
+----
+3
+
+# A translation error inside a transaction is an ordinary statement error.
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO tx_log VALUES (4);
+
+statement error
+SELECT FROM WHERE;
+----
+polyglot
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT id FROM tx_log;
+----
+3
+
+statement ok
+RESET polyglot_input_dialect;
+
+# ============== Independent sessions ==============
+
+statement ok con_tsql
+SET SESSION allow_parser_override_extension = 'strict';
+
+statement ok con_tsql
+SET SESSION polyglot_input_dialect = 'tsql';
+
+statement ok con_mysql
+SET SESSION allow_parser_override_extension = 'strict';
+
+statement ok con_mysql
+SET SESSION polyglot_input_dialect = 'mysql';
+
+query I con_tsql
+SELECT TOP 2 n FROM (VALUES (3), (1), (2)) AS t(n) ORDER BY n;
+----
+1
+2
+
+query T con_mysql
+SELECT TRUE || FALSE;
+----
+true
+
+# A third connection was never configured.
+query TT con_native
+SELECT TRUE || FALSE, current_setting('polyglot_input_dialect');
+----
+truefalse	(empty)
+
+# The same text means different things in the two sessions.
+query I con_tsql
+SELECT 7 / 2;
+----
+3
+
+query R con_mysql
+SELECT 7 / 2;
+----
+3.5
+
+query T con_tsql
+SELECT current_setting('polyglot_input_dialect');
+----
+tsql
+
+# Temporary tables belong to the session that created them.
+statement ok con_tsql
+CREATE TABLE #scratch (id INT);
+
+statement ok con_tsql
+INSERT INTO #scratch VALUES (1), (2), (3);
+
+query I con_tsql
+SELECT TOP 1 id FROM #scratch ORDER BY id DESC;
+----
+3
+
+# Shared tables are visible to every session, each in its own dialect.
+statement ok con_native
+CREATE TABLE shared_numbers AS SELECT * FROM range(1, 5) t(n);
+
+query I con_tsql
+SELECT TOP 2 n FROM shared_numbers ORDER BY n DESC;
+----
+4
+3
+
+query I con_mysql
+SELECT n FROM shared_numbers ORDER BY n LIMIT 1, 2;
+----
+2
+3
+
+# Resetting one session does not affect the other.
+statement ok con_tsql
+RESET polyglot_input_dialect;
+
+query T con_tsql
+SELECT TRUE || FALSE;
+----
+truefalse
+
+query T con_mysql
+SELECT TRUE || FALSE;
+----
+true
+
+statement ok con_native
+DROP TABLE shared_numbers;
