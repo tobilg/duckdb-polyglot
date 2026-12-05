@@ -3,5 +3,5 @@
 duckdb_extension_load(polyglot
     SOURCE_DIR ${CMAKE_CURRENT_LIST_DIR}
     LOAD_TESTS
-    EXTENSION_VERSION v0.6.0
+    EXTENSION_VERSION v0.7.0
 )

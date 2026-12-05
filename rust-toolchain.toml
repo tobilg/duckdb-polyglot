@@ -1,0 +1,7 @@
+# Cargo.toml requires Rust 1.99. Pinning the toolchain here makes rustup pick
+# it (and install it if missing) for every build, locally and in CI, where the
+# preinstalled default toolchain can be older.
+[toolchain]
+channel = "1.99.1"
+profile = "minimal"
+targets = ["wasm32-unknown-emscripten"]

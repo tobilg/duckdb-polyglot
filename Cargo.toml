@@ -1,8 +1,8 @@
 [package]
 name = "polyglot_core"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
-rust-version = "1.96"
+rust-version = "1.99"
 publish = false
 
 # The DuckDB extension itself is the C++ entry point in src/polyglot_extension.cpp.

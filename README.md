@@ -2,7 +2,7 @@
 
 A DuckDB extension that provides SQL transpilation and analysis capabilities, powered by the [polyglot-sql](https://crates.io/crates/polyglot-sql) crate. It can transpile SQL between 34 different dialects, validate SQL, parse SQL into AST (JSON), optimize queries, trace column lineage, and diff SQL statements.
 
-A connection can also opt in to an **input dialect**: after that it submits ordinary T-SQL, MySQL, PostgreSQL, ... statements through its existing DuckDB driver, database path or URL, and DuckDB executes them. See [Speaking another dialect to DuckDB](#speaking-another-dialect-to-duckdb), including [remote use over Quack](#remote-use-over-quack).
+A connection can also opt in to an **input dialect**: after that it submits ordinary T-SQL, MySQL, PostgreSQL, ... statements through its existing DuckDB driver, database path or URL, and DuckDB executes them. See [Speaking another dialect to DuckDB](#speaking-another-dialect-to-duckdb), [remote use over Quack](#remote-use-over-quack) and the [input dialects guide](docs/input-dialects.md).
 
 ## Installation
 You can install this extension from the community extension repo like this:
@@ -24,70 +24,38 @@ SELECT TOP 2 n FROM (VALUES (3), (1), (2)) AS t(n) ORDER BY n;   -- 1, 2
 RESET polyglot_input_dialect;
 ```
 
-From then on every statement the connection submits is translated from the selected dialect to DuckDB SQL, parsed with DuckDB's own grammar, and bound, prepared and executed in the same session and transaction as any other statement. This works through the DuckDB CLI, Python, JDBC and every other client, because it happens inside DuckDB's parser. An application or connection pool runs the two `SET` statements once when it opens a connection.
+From then on, every statement that connection submits is translated from the selected dialect to DuckDB SQL inside DuckDB's parser, and DuckDB binds, prepares and executes it in the same session and transaction. Because it happens inside DuckDB, it works through the CLI, Python, JDBC and every other client, with the database path or URL you already use. An application or connection pool runs the two `SET` statements once when it opens a connection.
 
-- **`polyglot_input_dialect`** is a connection (session) setting. Any name or alias from `polyglot_dialects()` is accepted (`'mssql'` selects `tsql`, `'postgres'` selects `postgresql`). Inspect it with `SELECT current_setting('polyglot_input_dialect')`, switch by setting another dialect, and return to DuckDB SQL with `RESET polyglot_input_dialect`. Each connection has its own value; `SET GLOBAL` is rejected.
-- **`allow_parser_override_extension = 'strict'`** is DuckDB's own switch that lets an extension take over parsing for the connection. Selecting a dialect fails with an explanatory error unless it is `'strict'` on that connection, and it cannot be relaxed again while a dialect is selected. This way a configuration that cannot take effect is an error instead of foreign SQL quietly running as DuckDB SQL.
-- **Errors are never papered over.** If a statement cannot be translated, or DuckDB rejects the generated SQL, the caller gets that error. The original text is never retried as DuckDB SQL, because a statement such as `SELECT TRUE || FALSE` is valid in both MySQL (logical `true`) and DuckDB (the string `truefalse`) with different results.
-- **Batches.** A submission with several statements is split at the source dialect's statement boundaries (semicolons inside strings and comments are safe), translated as a whole, and executed in order. If any statement fails to translate, none of the batch runs. The dialect that is active when a batch is submitted applies to all of it: a batch that contains `SET`/`RESET polyglot_input_dialect` next to other statements is rejected, so send that statement on its own. (One case cannot be detected: a single batch that enables the override, selects a dialect *and* contains further statements on a connection that had not enabled the override before. Those further statements are still parsed as DuckDB SQL.)
+What to know:
 
-### Prepared statements
-
-Parameters are bound through DuckDB's normal prepare/bind API; values never become part of the SQL text. Parameters keep their identity even when the translation reorders them:
-
-```python
-import duckdb
-
-con = duckdb.connect()
-con.execute("LOAD polyglot")
-con.execute("SET SESSION allow_parser_override_extension = 'strict'")
-con.execute("SET SESSION polyglot_input_dialect = 'mysql'")
-
-# MySQL: LIMIT <offset>, <row count>
-con.execute(
-    "SELECT n FROM (VALUES (10), (20), (30), (40)) AS t(n) ORDER BY n LIMIT ?, ?", [1, 2]
-).fetchall()  # [(20,), (30,)]
-```
-
-Positional `?`, numbered `$1`/`?1` and named parameters (BigQuery `@name`, bound as `name`) are supported. T-SQL and MySQL `@variables` have no DuckDB equivalent and are rejected with an `Unsupported` error.
-
-### Result semantics
-
-The translation preserves what the statement means in its dialect, not just its text. For example, in PostgreSQL, T-SQL, SQLite, Presto/Trino and Teradata `/` between integers is an integer division:
-
-```sql
-SET SESSION polyglot_input_dialect = 'postgresql';
-SELECT 5 / 2;      -- 2 (INTEGER); DuckDB's own answer would be 2.5
-SELECT 5.0 / 2;    -- 2.5
-```
-
-To do this the generated SQL calls `polyglot_typed_division(a, b)`, a helper that is replaced by DuckDB's integer or fractional division once the operand types are known. `polyglot_query` applies the same rules; `polyglot_transpile` remains a plain text translation.
+- **Two settings, both per connection.** `allow_parser_override_extension = 'strict'` is DuckDB's switch that lets an extension take over parsing; `polyglot_input_dialect` names the dialect (any name or alias from `polyglot_dialects()`). Selecting a dialect without `'strict'` is an error, so a setup that cannot take effect never goes unnoticed.
+- **Inspect, switch, reset.** `SELECT current_setting('polyglot_input_dialect')`, `SET SESSION polyglot_input_dialect = 'mysql'`, `RESET polyglot_input_dialect`.
+- **Errors are never papered over.** A statement that cannot be translated fails. It is never retried as DuckDB SQL, because text such as `SELECT TRUE || FALSE` is valid in both MySQL (`true`) and DuckDB (`truefalse`) with different results.
+- **Prepared statements work**, with values bound separately from the SQL. Parameters keep their identity when the translation reorders them: MySQL `LIMIT ?, ?` with `[1, 2]` skips one row and returns two.
+- **Results follow the source dialect.** PostgreSQL `SELECT 5 / 2` returns integer `2`, not DuckDB's `2.5`.
+- **Send `SET`/`RESET polyglot_input_dialect` on its own**, not inside a batch with other statements.
 
 ### Remote use over Quack
 
-[Quack](https://duckdb.org/docs/current/quack/overview) is DuckDB's own client/server protocol (the optional `quack` core extension). It owns the listener, authentication, transport and connection lifecycle; polyglot adds nothing to it and embedded use does not need it. Because a connected Quack client forwards its statements as text and the server executes them on a server-side DuckDB session, the same parser hook translates them there.
-
-**Server process** (the only process that loads polyglot):
+[Quack](https://duckdb.org/docs/current/quack/overview) is DuckDB's own client/server protocol (the optional `quack` core extension). The **server** process loads polyglot; **clients** are stock DuckDB and do not. After `CONNECT`, a client's statements run on its server session, so that is where the two `SET` statements go:
 
 ```sql
+-- server process
 LOAD polyglot;
 CALL quack_serve('quack:localhost:9494', token = 'super_secret');
 ```
 
-**Client process** (a stock DuckDB; polyglot is not loaded here). After `CONNECT`, every statement is sent to the server, so the two `SET` statements configure the *remote* session of this client:
-
 ```sql
+-- client process (stock DuckDB)
 ATTACH 'quack:localhost:9494' AS remote (TOKEN 'super_secret');
 CONNECT remote;
-SET SESSION allow_parser_override_extension = 'strict';   -- runs on the server session
-SET SESSION polyglot_input_dialect = 'tsql';              -- runs on the server session
+SET SESSION allow_parser_override_extension = 'strict';   -- configures the remote session
+SET SESSION polyglot_input_dialect = 'tsql';              -- configures the remote session
 SELECT TOP 2 n FROM (VALUES (3), (1), (2)) AS t(n) ORDER BY n;   -- 1, 2
-DISCONNECT;                                                -- back to local DuckDB SQL
+DISCONNECT;                                                -- local DuckDB SQL again
 ```
 
-Every connected client has its own server session and therefore its own dialect; the server's own connections keep speaking DuckDB SQL. After `DISCONNECT` the client executes locally again, with DuckDB semantics.
-
-`quack_query()` is stateless: each call runs on its own, and settings from an earlier call cannot be assumed to still apply. Translate explicitly per call with the server-side `polyglot_query` helper instead:
+Each connected client has its own dialect. `quack_query()` is stateless, so translate per call with the server-side `polyglot_query` helper:
 
 ```sql
 SELECT *
@@ -98,12 +66,12 @@ FROM quack_query(
 );
 ```
 
-### Limitations
+### More
 
-- The extension is built against DuckDB's C++ API and loads only into the exact DuckDB version it was built for (currently v2.0.1). Over Quack this applies to the server; clients only need the `quack` extension.
-- Translation coverage is that of [polyglot-sql](https://crates.io/crates/polyglot-sql) (pinned to 0.14.4). Statements it cannot translate fail; DuckDB-only syntax (`ATTACH`, `PRAGMA`, list literals, ...) is generally not valid in a foreign dialect, so `RESET polyglot_input_dialect` before using it, or wrap it in `polyglot_query('...', 'duckdb')`.
-- Error positions reported by DuckDB refer to the generated DuckDB SQL, which is included in the message when DuckDB rejects it.
-- Quack is the only network protocol. PostgreSQL, MySQL and T-SQL are input *SQL dialects*; their wire protocols are not implemented.
+- **[Input dialects guide](docs/input-dialects.md)**: how it works, Python and JDBC examples, parameters, batches, result semantics, Quack in detail, error messages and what to do, limitations.
+- **[Architecture and development notes](docs/architecture.md)**: the C++ entry point, the Rust core, build and tests.
+
+The extension loads only into the exact DuckDB version it was built for (currently v2.0.1). Quack is the only network protocol: PostgreSQL, MySQL and T-SQL are input *SQL dialects*, not wire protocols.
 
 ## Functions
 
@@ -264,7 +232,7 @@ The extension has a C++ entry point (`src/polyglot_extension.cpp`), which regist
 ### Dependencies
 
 - A C++ toolchain, [CMake](https://cmake.org) and [Make](https://www.gnu.org/software/make) (optionally Ninja)
-- [Rust toolchain](https://rustup.rs/) (1.96 or newer)
+- [Rust](https://rustup.rs/) via rustup (the toolchain is pinned in `rust-toolchain.toml` and installed on first use)
 - Git
 - Python 3 (only for the client tests)
 
@@ -310,6 +278,8 @@ SELECT polyglot_optimize('SELECT a FROM t WHERE b = 1', 'generic');
 SELECT * FROM polyglot_lineage('SELECT a FROM t', 'generic', 'a');
 SELECT * FROM polyglot_diff('SELECT a FROM t', 'SELECT b FROM t', 'generic');
 ```
+
+See [docs/architecture.md](docs/architecture.md) for how the pieces fit together.
 
 ## Testing
 
